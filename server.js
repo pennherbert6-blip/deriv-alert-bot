@@ -275,3 +275,6 @@ http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/pla
   console.log('Bot started');
   poll();
 })();
+
+// keep the free Render instance awake: visit our own public address every 10 minutes
+if (process.env.RENDER_EXTERNAL_URL) setInterval(() => fetch(process.env.RENDER_EXTERNAL_URL).catch(() => {}), 10 * 60 * 1000);
