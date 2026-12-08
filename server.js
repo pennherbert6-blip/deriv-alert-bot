@@ -13,14 +13,36 @@ if (!TOKEN) { console.error('Set TELEGRAM_TOKEN'); process.exit(1); }
 const ALIAS = { GOLD: 'frxXAUUSD', XAUUSD: 'frxXAUUSD', SILVER: 'frxXAGUSD', XAGUSD: 'frxXAGUSD', V10: 'R_10', V25: 'R_25', V50: 'R_50', V75: 'R_75', V100: 'R_100',
   'V75(1S)': '1HZ75V', 'V100(1S)': '1HZ100V', V100S: '1HZ100V', V75S: '1HZ75V', BOOM1000: 'BOOM1000', BOOM500: 'BOOM500', CRASH1000: 'CRASH1000', CRASH500: 'CRASH500',
   STEP: 'stpRNG', STEPINDEX: 'stpRNG' };
+// names Deriv itself uses (loaded live from Deriv), so TradingView-style names work too:
+// STEP_INDEX_300, JUMP_75_INDEX, VOLATILITY_25_1S, Volatility 75 (1s) Index, V75S ...
+const STATIC = { STEPINDEX: 'stpRNG', STEPINDEX200: 'stpRNG2', STEPINDEX300: 'stpRNG3', STEPINDEX400: 'stpRNG4', STEPINDEX500: 'stpRNG5',
+  JUMP10INDEX: 'JD10', JUMP25INDEX: 'JD25', JUMP50INDEX: 'JD50', JUMP75INDEX: 'JD75', JUMP100INDEX: 'JD100' };
+const NAMES = {}; // normalised name -> code
+const DISPLAY = {}; // code -> display name
+const norm = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+function addName(code, display) {
+  DISPLAY[code] = display;
+  const n = norm(display);
+  const keys = new Set([n, n.replace(/INDEX$/, ''), n.replace('INDEX', ''), norm(code)]);
+  let m = n.match(/^VOLATILITY(\d+)(1S)?INDEX$/); if (m) { keys.add('V' + m[1] + (m[2] ? 'S' : '')); keys.add('V' + m[1] + (m[2] || '')); keys.add('VOLATILITY' + m[1] + (m[2] || '')); }
+  m = n.match(/^STEPINDEX(\d*)$/); if (m) keys.add('STEP' + m[1]);
+  m = n.match(/^JUMP(\d+)INDEX$/); if (m) keys.add('JUMP' + m[1]);
+  for (const k of keys) if (k && !NAMES[k]) NAMES[k] = code;
+}
+for (const [k, v] of Object.entries(STATIC)) NAMES[k] = NAMES[k] || v;
 function toSym(s) {
-  const u = String(s || '').toUpperCase().replace(/[\/\s]/g, '');
+  const u = norm(s);
   if (ALIAS[u]) return ALIAS[u];
+  if (NAMES[u]) return NAMES[u];
   if (/^[A-Z]{6}$/.test(u)) return 'frx' + u;
   if (/^FRX[A-Z]{6}$/.test(u)) return 'frx' + u.slice(3);
+  // TradingView cuts long names short (VOLATILITY_25_IN, VOLATILITY_100_1): match the start
+  if (u.length >= 6) { const hits = [...new Set(Object.keys(NAMES).filter(k => k.startsWith(u)).map(k => NAMES[k]))]; if (hits.length === 1) return hits[0]; }
+  let m = u.match(/^V(?:OLATILITY)?(\d+?)(?:1S|S)(?:INDEX)?$/); if (m) return '1HZ' + m[1] + 'V';
+  m = u.match(/^V(?:OLATILITY)?(\d+)(?:INDEX|IN|I)?$/); if (m) return 'R_' + m[1];
   return String(s);
 }
-const nice = s => s.startsWith('frx') ? s.slice(3, 6) + '/' + s.slice(6) : (Object.entries(ALIAS).find(([, v]) => v === s) || [s])[0];
+const nice = s => s.startsWith('frx') ? s.slice(3, 6) + '/' + s.slice(6) : (DISPLAY[s] || (Object.entries(ALIAS).find(([, v]) => v === s) || [s])[0]);
 const fmtTime = t => new Intl.DateTimeFormat('en-GB', { timeZone: TZ, day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }).format(t);
 
 // ---------- telegram ----------
@@ -30,7 +52,10 @@ async function tg(method, body) {
     return await r.json();
   } catch (e) { console.error('tg', method, e.message); return { ok: false }; }
 }
-const say = (chat, text) => tg('sendMessage', { chat_id: chat, text, disable_web_page_preview: true });
+const MENU = { keyboard: [[{ text: '🔔 New alert' }, { text: '📋 Watchlist' }], [{ text: '🗂 My alerts' }, { text: '➕ Add to watchlist' }]], resize_keyboard: true, is_persistent: true };
+const say = (chat, text, markup) => tg('sendMessage', { chat_id: chat, text, disable_web_page_preview: true, reply_markup: markup || MENU });
+const DEFAULT_PAIRS = ['frxGBPUSD', 'frxEURUSD', 'frxUSDJPY', 'frxXAUUSD', 'R_75', '1HZ75V', 'R_25', '1HZ25V', 'stpRNG', 'JD75', 'BOOM1000', 'CRASH1000'];
+const grid = (items, cols) => { const rows = []; for (let i = 0; i < items.length; i += cols) rows.push(items.slice(i, i + cols)); return rows; };
 
 // ---------- state (kept in a pinned message in each chat, so restarts lose nothing) ----------
 const chats = {}; // chatId -> { alerts:[{id,sym,level,dir,note}], watch:[sym], storeMsg }
@@ -38,11 +63,11 @@ const HEAD = '📌 Alert storage — please keep this message pinned.\n';
 const loading = {};
 function loadChat(id) { return loading[id] = loading[id] || loadChat2(id); }
 async function loadChat2(id) {
-  const c = { alerts: [], watch: [], storeMsg: null };
+  const c = { alerts: [], watch: [], list: [], storeMsg: null };
   const r = await tg('getChat', { chat_id: id });
   const pm = r.ok && r.result.pinned_message;
   if (pm && pm.text && pm.text.startsWith(HEAD)) {
-    try { const d = JSON.parse(pm.text.slice(HEAD.length)); c.alerts = d.a || []; c.watch = d.w || []; c.storeMsg = pm.message_id; } catch (e) {}
+    try { const d = JSON.parse(pm.text.slice(HEAD.length)); c.alerts = d.a || []; c.watch = d.w || []; c.list = d.l || []; c.storeMsg = pm.message_id; } catch (e) {}
   }
   chats[id] = c; resubscribe();
   return c;
@@ -52,7 +77,7 @@ async function save(id) {
   if (saving[id]) { saving[id].again = true; return; }
   saving[id] = {};
   const c = chats[id];
-  const text = HEAD + JSON.stringify({ a: c.alerts, w: c.watch });
+  const text = HEAD + JSON.stringify({ a: c.alerts, w: c.watch, l: c.list });
   let ok = false;
   if (c.storeMsg) { const r = await tg('editMessageText', { chat_id: id, message_id: c.storeMsg, text }); ok = r.ok || /not modified/.test(r.description || ''); }
   if (!ok) {
@@ -72,7 +97,7 @@ const subscribed = new Set();
 function connect() {
   ws = new WebSocket(ENDPOINTS[ep]);
   const openT = setTimeout(() => { if (ws.readyState !== 1) { try { ws.close(); } catch (e) {} } }, 10000);
-  ws.onopen = () => { clearTimeout(openT); console.log('Deriv connected', ENDPOINTS[ep]); subscribed.clear(); resubscribe(); };
+  ws.onopen = () => { clearTimeout(openT); console.log('Deriv connected', ENDPOINTS[ep]); subscribed.clear(); resubscribe(); loadSymbols(); };
   ws.onmessage = e => { try { onMsg(JSON.parse(e.data)); } catch (x) { console.error(x); } };
   ws.onclose = () => { clearTimeout(openT); if (!good) ep = (ep + 1) % ENDPOINTS.length; setTimeout(connect, 3000); };
   ws.onerror = () => {};
@@ -95,6 +120,15 @@ function resubscribe() {
   }
 }
 setInterval(resubscribe, 10 * 60 * 1000); // retry closed markets
+function loadSymbols() {
+  const id = reqId++;
+  onceHandlers[id] = m => {
+    const list = m.active_symbols || [];
+    for (const x of list) { const code = x.symbol || x.underlying_symbol; const name = x.display_name || x.underlying_symbol_name || x.name; if (code && name) addName(code, name); }
+    console.log('Loaded', list.length, 'Deriv symbols');
+  };
+  send({ active_symbols: 'brief', req_id: id });
+}
 function onMsg(m) {
   if (onceHandlers[m.req_id]) { const h = onceHandlers[m.req_id]; delete onceHandlers[m.req_id]; if (!m.error) h(m); return; }
   if (m.error) {
@@ -184,6 +218,8 @@ function smcCheck(sym, silent) {
 
 // ---------- commands ----------
 const HELP = `Deriv Alert Bot 🤖
+Use the menu buttons below, or type commands:
+
 /alert GBPUSD 1.2650 — alert when price reaches 1.2650 (add a note after it if you like)
 /alerts — list your alerts
 /del 2 — delete alert number 2
@@ -193,11 +229,16 @@ const HELP = `Deriv Alert Bot 🤖
 /unwatch GBPUSD — stop them
 /symbols — symbol names you can use
 
+Watchlist:
+/add STEP_INDEX JUMP_75_INDEX V25S — add symbols (several at once)
+/wl — live prices of your watchlist
+/remove STEP_INDEX — take one off
+
 Alerts work 24/7, even when your phone is off. Prices come from Deriv; Exness and other brokers can differ by a few pips.`;
-const SYMS = `Forex: GBPUSD, EURUSD, USDJPY, GBPJPY, AUDUSD… (any 6-letter pair)
+const SYMS0 = `Forex: GBPUSD, EURUSD, USDJPY, GBPJPY, AUDUSD… (any 6-letter pair)
 Metals: GOLD (XAUUSD), SILVER
-Synthetics: V10, V25, V50, V75, V100, V75S, V100S (1-second), BOOM1000, BOOM500, CRASH1000, CRASH500, STEP
-Or any Deriv code, e.g. R_75, 1HZ100V, frxEURAUD`;
+Synthetics: type the name as TradingView or Deriv shows it, e.g. STEP_INDEX, STEP_INDEX_300, JUMP_75_INDEX, VOLATILITY_25_1S, VOLATILITY_75_INDEX — or short: V75, V25S, STEP300, JUMP75`;
+const symsText = () => { const syn = Object.entries(DISPLAY).filter(([c]) => !c.startsWith('frx') && !c.startsWith('cry') && !c.startsWith('OTC')).map(([, n]) => n).sort(); return SYMS0 + (syn.length ? '\n\nAll Deriv synthetics right now:\n' + syn.join('\n') : ''); };
 function firstPrice(sym, ms = 8000) {
   return new Promise(res => {
     if (price[sym] != null) return res(price[sym]);
@@ -209,12 +250,89 @@ function firstPrice(sym, ms = 8000) {
   });
 }
 
+// one fresh quote: last price + change since today's open
+function quote(sym, ms = 8000) {
+  return new Promise(res => {
+    const id = reqId++; let done = false;
+    const fin = v => { if (!done) { done = true; delete onceHandlers[id]; res(v); } };
+    onceHandlers[id] = m => {
+      const k = m.candles && m.candles[m.candles.length - 1];
+      if (m.pip_size != null) pip[sym] = +m.pip_size;
+      if (!k) return fin(null);
+      const p = +k.close, o = +k.open; price[sym] = price[sym] ?? p;
+      fin({ p, chg: o ? (p - o) / o * 100 : 0 });
+    };
+    send({ ticks_history: sym, style: 'candles', granularity: 86400, count: 1, end: 'latest', req_id: id });
+    setTimeout(() => fin(null), ms);
+  });
+}
+const fmtNum = (sym, p) => Number(p).toLocaleString('en-US', { minimumFractionDigits: Math.min(6, pip[sym] ?? 2), maximumFractionDigits: Math.min(6, pip[sym] ?? 2) });
+async function showList(id, c) {
+  if (!c.list.length) return say(id, 'Your watchlist is empty. Add symbols: /add STEP_INDEX JUMP_75_INDEX V25S GBPUSD');
+  const qs = await Promise.all(c.list.map(s => quote(s)));
+  const lines = c.list.map((s, i) => { const q = qs[i]; return q ? `${q.chg >= 0 ? '🟢' : '🔴'} ${nice(s)}: ${fmtNum(s, q.p)} (${q.chg >= 0 ? '+' : ''}${q.chg.toFixed(2)}%)` : `⚪ ${nice(s)}: closed / no price`; });
+  return say(id, '📋 Watchlist · ' + fmtTime(new Date()) + '\n\n' + lines.join('\n'));
+}
+
+async function createAlert(id, c, sym, level, note) {
+  if (c.alerts.length >= 50) return say(id, 'You have 50 alerts. Delete some first (🗂 My alerts).');
+  const q = await quote(sym); const p = q ? q.p : await firstPrice(sym);
+  if (p == null) return say(id, `Couldn't get a price for ${nice(sym)}. Check the name with /symbols. Forex is closed at weekends; try again when it opens.`);
+  const a = { id: Date.now(), sym, level, dir: level >= p ? 1 : -1, note: String(note || '').slice(0, 120) };
+  c.alerts.push(a); await save(id); resubscribe();
+  return say(id, `✅ Alert set: ${nice(sym)} ${a.dir > 0 ? 'rises to' : 'falls to'} ${fp(sym, level)} (now ${fp(sym, p)})${a.note ? '\n📝 ' + a.note : ''}`);
+}
+function pairMenu(id, c) {
+  const syms = (c.list.length ? c.list : DEFAULT_PAIRS).slice(0, 40);
+  const kb = grid(syms.map(s => ({ text: nice(s).replace(' Index', ''), callback_data: 'al:' + s })), 2);
+  kb.push([{ text: '✏️ Another symbol', callback_data: 'other' }]);
+  return say(id, 'Choose the pair for your alert:', { inline_keyboard: kb });
+}
+function alertsMenu(id, c) {
+  if (!c.alerts.length) return say(id, 'You have no alerts. Tap 🔔 New alert to set one.');
+  const text = '🗂 Your alerts:\n\n' + c.alerts.map((a, i) => `${i + 1}. ${nice(a.sym)} ${a.dir > 0 ? '↑' : '↓'} ${fp(a.sym, a.level)}${a.note ? ' — ' + a.note : ''}`).join('\n') + '\n\nTap a button to delete an alert.';
+  const kb = grid(c.alerts.map((a, i) => ({ text: `❌ ${i + 1}. ${nice(a.sym).replace(' Index', '')} ${fp(a.sym, a.level)}`, callback_data: 'dl:' + a.id })), 1);
+  return say(id, text, { inline_keyboard: kb });
+}
+async function onCallback(q) {
+  const id = String(q.message.chat.id), d = q.data || '';
+  tg('answerCallbackQuery', { callback_query_id: q.id });
+  if (ONLY_OWNERS && !OWNERS.includes(id)) return;
+  const c = await loadChat(id);
+  if (d.startsWith('al:')) {
+    const sym = d.slice(3); const qt = await quote(sym);
+    c.pending = { kind: 'price', sym };
+    return say(id, `${nice(sym)} is now ${qt ? fmtNum(sym, qt.p) : 'unavailable (market may be closed)'}.\n\nType your alert price (you can add a note after it, e.g. 1.2650 H1 order block):`, { force_reply: true, input_field_placeholder: qt ? String(qt.p) : 'price' });
+  }
+  if (d === 'other') { c.pending = { kind: 'symbol' }; return say(id, 'Type the symbol, e.g. GBPJPY, STEP_INDEX_300, VOLATILITY_25_1S:', { force_reply: true }); }
+  if (d.startsWith('dl:')) {
+    const n = c.alerts.length; c.alerts = c.alerts.filter(a => String(a.id) !== d.slice(3));
+    if (c.alerts.length !== n) { await save(id); await say(id, 'Alert deleted.'); }
+    return alertsMenu(id, c);
+  }
+}
+
 async function onCommand(id, text) {
   const c = await loadChat(id);
+  const t0 = text.trim();
+  if (t0 === '🔔 New alert') { c.pending = null; return pairMenu(id, c); }
+  if (t0 === '📋 Watchlist') { c.pending = null; return showList(id, c); }
+  if (t0 === '🗂 My alerts') { c.pending = null; return alertsMenu(id, c); }
+  if (t0 === '➕ Add to watchlist') { c.pending = { kind: 'add' }; return say(id, 'Type the symbols to add, separated by spaces, e.g.\nSTEP_INDEX JUMP_75_INDEX VOLATILITY_25_1S GBPUSD', { force_reply: true }); }
+  if (c.pending && !t0.startsWith('/')) {
+    const p = c.pending; c.pending = null;
+    if (p.kind === 'price') {
+      const [num, ...note] = t0.split(/\s+/); const level = parseFloat(num.replace(/,/g, '').replace(/(\d)\s/g, '$1'));
+      if (!isFinite(level)) { c.pending = p; return say(id, 'Please type just the price as a number, e.g. 1.2650', { force_reply: true }); }
+      return createAlert(id, c, p.sym, level, note.join(' '));
+    }
+    if (p.kind === 'symbol') { const sym = toSym(t0.split(/\s+/)[0]); return onCallback({ id: '0', data: 'al:' + sym, message: { chat: { id } } }); }
+    if (p.kind === 'add') text = '/add ' + t0;
+  }
   const [cmd0, ...args] = text.trim().split(/\s+/);
   const cmd = cmd0.toLowerCase().replace(/@.*$/, '');
   if (cmd === '/start' || cmd === '/help') return say(id, HELP + `\n\nYour chat id: ${id}`);
-  if (cmd === '/symbols') return say(id, SYMS);
+  if (cmd === '/symbols') return say(id, symsText().slice(0, 4000));
   if (cmd === '/price') {
     if (!args[0]) return say(id, 'Example: /price GBPUSD');
     const sym = toSym(args[0]); const p = await firstPrice(sym);
@@ -224,11 +342,7 @@ async function onCommand(id, text) {
     const level = parseFloat(String(args[1] || '').replace(',', '.'));
     if (!args[0] || !isFinite(level)) return say(id, 'Example: /alert GBPUSD 1.2650 retest of H1 block');
     if (c.alerts.length >= 50) return say(id, 'You have 50 alerts. Delete some with /del first.');
-    const sym = toSym(args[0]); const p = await firstPrice(sym);
-    if (p == null) return say(id, `Couldn't get a price for ${args[0]}. Check the name with /symbols. Forex is closed at weekends; try again when it opens.`);
-    const a = { id: Date.now(), sym, level, dir: level >= p ? 1 : -1, note: args.slice(2).join(' ').slice(0, 120) };
-    c.alerts.push(a); await save(id); resubscribe();
-    return say(id, `✅ Alert set: ${nice(sym)} ${a.dir > 0 ? 'rises to' : 'falls to'} ${fp(sym, level)} (now ${fp(sym, p)})`);
+    return createAlert(id, c, toSym(args[0]), level, args.slice(2).join(' '));
   }
   if (cmd === '/alerts' || cmd === '/list') {
     if (!c.alerts.length) return say(id, 'No alerts. Set one: /alert GBPUSD 1.2650');
@@ -239,6 +353,21 @@ async function onCommand(id, text) {
     if (!(n >= 1 && n <= c.alerts.length)) return say(id, 'Example: /del 2 (see numbers with /alerts)');
     const [a] = c.alerts.splice(n - 1, 1); await save(id);
     return say(id, `Deleted: ${nice(a.sym)} ${fp(a.sym, a.level)}`);
+  }
+  if (cmd === '/wl' || cmd === '/watchlist') return showList(id, c);
+  if (cmd === '/add') {
+    if (!args.length) return say(id, 'Example: /add STEP_INDEX JUMP_75_INDEX V25S GBPUSD');
+    const syms = [...new Set(args.map(toSym))].filter(s => !c.list.includes(s));
+    const qs = await Promise.all(syms.map(s => quote(s)));
+    const ok = [], bad = [];
+    syms.forEach((s, i) => { if (qs[i] || s.startsWith('frx')) ok.push(s); else bad.push(s); });
+    c.list.push(...ok.slice(0, Math.max(0, 40 - c.list.length))); await save(id);
+    return say(id, (ok.length ? `✅ Added: ${ok.map(nice).join(', ')}` : 'Nothing new added.') + (bad.length ? `\n❓ Not found: ${bad.join(', ')} (see /symbols)` : '') + `\nYou have ${c.list.length} on your watchlist. Send /wl to see prices.`);
+  }
+  if (cmd === '/remove') {
+    const syms = args.map(toSym); const before = c.list.length;
+    c.list = c.list.filter(s => !syms.includes(s)); await save(id);
+    return say(id, before === c.list.length ? 'That symbol isn’t on your watchlist. Send /wl to see it.' : `Removed. ${c.list.length} left.`);
   }
   if (cmd === '/clear') { c.alerts = []; await save(id); return say(id, 'All alerts deleted.'); }
   if (cmd === '/watch') {
@@ -254,9 +383,10 @@ async function onCommand(id, text) {
 let offset = 0;
 async function poll() {
   while (true) {
-    const r = await tg('getUpdates', { offset, timeout: 50, allowed_updates: ['message'] });
+    const r = await tg('getUpdates', { offset, timeout: 50, allowed_updates: ['message', 'callback_query'] });
     if (r.ok) for (const u of r.result) {
       offset = u.update_id + 1;
+      if (u.callback_query) { try { await onCallback(u.callback_query); } catch (e) { console.error(e); } continue; }
       const m = u.message; if (!m || !m.text) continue;
       const id = String(m.chat.id);
       if (ONLY_OWNERS && !OWNERS.includes(id)) { say(id, 'This bot is private.'); continue; }
