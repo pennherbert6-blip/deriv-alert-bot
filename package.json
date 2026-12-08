@@ -1,0 +1,9 @@
+{
+  "name": "deriv-alert-bot",
+  "version": "1.0.0",
+  "description": "Telegram price and smart-money alerts on Deriv prices, running 24/7",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=22" },
+  "license": "MIT"
+}
