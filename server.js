@@ -38,6 +38,9 @@ function toSym(s) {
   if (/^FRX[A-Z]{6}$/.test(u)) return 'frx' + u.slice(3);
   // TradingView cuts long names short (VOLATILITY_25_IN, VOLATILITY_100_1): match the start
   if (u.length >= 6) { const hits = [...new Set(Object.keys(NAMES).filter(k => k.startsWith(u)).map(k => NAMES[k]))]; if (hits.length === 1) return hits[0]; }
+  if (/^(NAS100|NASDAQ|USTEC|USTECH|USTECH100|US100)$/.test(u)) return NAMES.USTECH100 || 'OTC_NDX';
+  if (/^(US30|DOW|DJ30|WALLSTREET30|WALLSTREET)$/.test(u)) return NAMES.WALLSTREET30 || 'OTC_DJI';
+  if (/^(SPX500|US500|SP500)$/.test(u)) return NAMES.US500 || 'OTC_SPC';
   let m = u.match(/^V(?:OLATILITY)?(\d+?)(?:1S|S)(?:INDEX)?$/); if (m) return '1HZ' + m[1] + 'V';
   m = u.match(/^V(?:OLATILITY)?(\d+)(?:INDEX|IN|I)?$/); if (m) return 'R_' + m[1];
   return String(s);
@@ -52,8 +55,12 @@ async function tg(method, body) {
     return await r.json();
   } catch (e) { console.error('tg', method, e.message); return { ok: false }; }
 }
-const MENU = { keyboard: [[{ text: '🔔 New alert' }, { text: '📋 Watchlist' }], [{ text: '🗂 My alerts' }, { text: '➕ Add to watchlist' }]], resize_keyboard: true, is_persistent: true };
+const MENU = { keyboard: [[{ text: '🔔 New alert' }, { text: '📋 Watchlists' }], [{ text: '🗂 My alerts' }, { text: '➕ Add to watchlist' }]], resize_keyboard: true, is_persistent: true };
 const say = (chat, text, markup) => tg('sendMessage', { chat_id: chat, text, disable_web_page_preview: true, reply_markup: markup || MENU });
+const DEFAULT_LISTS = {
+  Deriv: ['VOLATILITY_25_INDEX', 'VOLATILITY_90_1S', 'VOLATILITY_5_INDEX', 'JUMP_75_INDEX', 'VOLATILITY_50_1S', 'JUMP_100_INDEX', 'VOLATILITY_30_1S', 'VOLATILITY_100_1S', 'VOLATILITY_15_INDEX', 'VOLATILITY_15_1S', 'VOLATILITY_5_1S', 'STEP_INDEX_300', 'VOLATILITY_75_1S', 'JUMP_10_INDEX', 'STEP_INDEX', 'VOLATILITY_25_1S', 'VOLATILITY_10_INDEX', 'VOLATILITY_10_1S', 'STEP_INDEX_200', 'STEP_INDEX_500', 'STEP_INDEX_400', 'VOLATILITY_50_INDEX', 'VOLATILITY_150_1S', 'VOLATILITY_75_INDEX', 'JUMP_50_INDEX', 'JUMP_25_INDEX', 'VOLATILITY_30_INDEX'],
+  Forex: ['USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'GBPJPY', 'USDCAD', 'USDCHF', 'NZDUSD', 'EURJPY', 'GBPCAD', 'XAUUSD', 'NAS100']
+};
 const DEFAULT_PAIRS = ['frxGBPUSD', 'frxEURUSD', 'frxUSDJPY', 'frxXAUUSD', 'R_75', '1HZ75V', 'R_25', '1HZ25V', 'stpRNG', 'JD75', 'BOOM1000', 'CRASH1000'];
 const grid = (items, cols) => { const rows = []; for (let i = 0; i < items.length; i += cols) rows.push(items.slice(i, i + cols)); return rows; };
 
@@ -63,11 +70,11 @@ const HEAD = '📌 Alert storage — please keep this message pinned.\n';
 const loading = {};
 function loadChat(id) { return loading[id] = loading[id] || loadChat2(id); }
 async function loadChat2(id) {
-  const c = { alerts: [], watch: [], list: [], storeMsg: null };
+  const c = { alerts: [], watch: [], list: [], lists: null, storeMsg: null };
   const r = await tg('getChat', { chat_id: id });
   const pm = r.ok && r.result.pinned_message;
   if (pm && pm.text && pm.text.startsWith(HEAD)) {
-    try { const d = JSON.parse(pm.text.slice(HEAD.length)); c.alerts = d.a || []; c.watch = d.w || []; c.list = d.l || []; c.storeMsg = pm.message_id; } catch (e) {}
+    try { const d = JSON.parse(pm.text.slice(HEAD.length)); c.alerts = d.a || []; c.watch = d.w || []; c.list = d.l || []; c.lists = d.L || null; c.storeMsg = pm.message_id; } catch (e) {}
   }
   chats[id] = c; resubscribe();
   return c;
@@ -77,7 +84,7 @@ async function save(id) {
   if (saving[id]) { saving[id].again = true; return; }
   saving[id] = {};
   const c = chats[id];
-  const text = HEAD + JSON.stringify({ a: c.alerts, w: c.watch, l: c.list });
+  const text = HEAD + JSON.stringify({ a: c.alerts, w: c.watch, L: c.lists || undefined });
   let ok = false;
   if (c.storeMsg) { const r = await tg('editMessageText', { chat_id: id, message_id: c.storeMsg, text }); ok = r.ok || /not modified/.test(r.description || ''); }
   if (!ok) {
@@ -130,7 +137,7 @@ function loadSymbols() {
   send({ active_symbols: 'brief', req_id: id });
 }
 function onMsg(m) {
-  if (onceHandlers[m.req_id]) { const h = onceHandlers[m.req_id]; delete onceHandlers[m.req_id]; if (!m.error) h(m); return; }
+  if (onceHandlers[m.req_id]) { const h = onceHandlers[m.req_id]; delete onceHandlers[m.req_id]; h(m); return; }
   if (m.error) {
     const r = reqs[m.req_id];
     if (r) { subscribed.delete(r.k); if (!/MarketIsClosed|AlreadySubscribed/.test(m.error.code)) console.log('Deriv error', r.sym, m.error.code, m.error.message); if (r.k.startsWith('t:') && !good && /Unrecognised|InputValidation/.test(m.error.code)) ws.close(); }
@@ -230,9 +237,8 @@ Use the menu buttons below, or type commands:
 /symbols — symbol names you can use
 
 Watchlist:
-/add STEP_INDEX JUMP_75_INDEX V25S — add symbols (several at once)
-/wl — live prices of your watchlist
-/remove STEP_INDEX — take one off
+/wl Forex — prices of a list (you have Deriv and Forex)
+/add Forex GBPAUD EURCAD — add symbols to a list
 
 Alerts work 24/7, even when your phone is off. Prices come from Deriv; Exness and other brokers can differ by a few pips.`;
 const SYMS0 = `Forex: GBPUSD, EURUSD, USDJPY, GBPJPY, AUDUSD… (any 6-letter pair)
@@ -256,6 +262,7 @@ function quote(sym, ms = 8000) {
     const id = reqId++; let done = false;
     const fin = v => { if (!done) { done = true; delete onceHandlers[id]; res(v); } };
     onceHandlers[id] = m => {
+      if (m.error) return fin(null);
       const k = m.candles && m.candles[m.candles.length - 1];
       if (m.pip_size != null) pip[sym] = +m.pip_size;
       if (!k) return fin(null);
@@ -267,11 +274,42 @@ function quote(sym, ms = 8000) {
   });
 }
 const fmtNum = (sym, p) => Number(p).toLocaleString('en-US', { minimumFractionDigits: Math.min(6, pip[sym] ?? 2), maximumFractionDigits: Math.min(6, pip[sym] ?? 2) });
-async function showList(id, c) {
-  if (!c.list.length) return say(id, 'Your watchlist is empty. Add symbols: /add STEP_INDEX JUMP_75_INDEX V25S GBPUSD');
-  const qs = await Promise.all(c.list.map(s => quote(s)));
-  const lines = c.list.map((s, i) => { const q = qs[i]; return q ? `${q.chg >= 0 ? '🟢' : '🔴'} ${nice(s)}: ${fmtNum(s, q.p)} (${q.chg >= 0 ? '+' : ''}${q.chg.toFixed(2)}%)` : `⚪ ${nice(s)}: closed / no price`; });
-  return say(id, '📋 Watchlist · ' + fmtTime(new Date()) + '\n\n' + lines.join('\n'));
+// ---------- watchlists (several named lists per chat) ----------
+function getLists(c) {
+  if (!c.lists) {
+    c.lists = {};
+    for (const [n, arr] of Object.entries(DEFAULT_LISTS)) c.lists[n] = [...new Set(arr.map(toSym))];
+    if (c.list && c.list.length) c.lists['My list'] = c.list;
+    c.list = [];
+  }
+  return c.lists;
+}
+const short = s => nice(s).replace(' Index', '').replace('Volatility', 'Vol');
+function listPicker(id, c, act, title) {
+  const L = getLists(c);
+  const kb = grid(Object.keys(L).map(n => ({ text: `${n} (${L[n].length})`, callback_data: act + ':' + n })), 2);
+  if (act === 'wl') kb.push([{ text: '🆕 New list', callback_data: 'nl' }]);
+  return say(id, title, { inline_keyboard: kb });
+}
+async function showList(id, c, name) {
+  const L = getLists(c);
+  if (!name || !L[name]) return listPicker(id, c, 'wl', '📋 Choose a watchlist:');
+  c.cur = name;
+  const syms = L[name];
+  const kb = { inline_keyboard: [[{ text: '🔔 Set an alert', callback_data: 'pl:' + name }, { text: '🔄 Refresh', callback_data: 'wl:' + name }], [{ text: '➕ Add', callback_data: 'ad:' + name }, { text: '➖ Remove', callback_data: 'rm:' + name }], [{ text: '📋 Other lists', callback_data: 'lists' }]] };
+  if (!syms.length) return say(id, `📋 ${name} is empty. Tap ➕ Add.`, kb);
+  const qs = await Promise.all(syms.map(s => quote(s)));
+  const lines = syms.map((s, i) => { const q = qs[i]; return q ? `${q.chg >= 0 ? '🟢' : '🔴'} ${short(s)}: ${fmtNum(s, q.p)} (${q.chg >= 0 ? '+' : ''}${q.chg.toFixed(2)}%)` : `⚪ ${short(s)}: closed / no price`; });
+  return say(id, `📋 ${name} · ${fmtTime(new Date())}\n\n` + lines.join('\n'), kb);
+}
+async function addToList(id, c, name, words) {
+  const L = getLists(c); if (!L[name]) L[name] = [];
+  const syms = [...new Set(words.map(toSym))].filter(s => !L[name].includes(s));
+  const qs = await Promise.all(syms.map(s => quote(s)));
+  const ok = [], bad = [];
+  syms.forEach((s, i) => { if (qs[i] || s.startsWith('frx')) ok.push(s); else bad.push(s); });
+  L[name].push(...ok.slice(0, Math.max(0, 40 - L[name].length))); c.cur = name; await save(id);
+  return say(id, (ok.length ? `✅ Added to ${name}: ${ok.map(short).join(', ')}` : 'Nothing new added.') + (bad.length ? `\n❓ Not found: ${bad.join(', ')} (see /symbols)` : '') + `\n${name} now has ${L[name].length} symbols.`, { inline_keyboard: [[{ text: `📋 Open ${name}`, callback_data: 'wl:' + name }]] });
 }
 
 async function createAlert(id, c, sym, level, note) {
@@ -282,11 +320,12 @@ async function createAlert(id, c, sym, level, note) {
   c.alerts.push(a); await save(id); resubscribe();
   return say(id, `✅ Alert set: ${nice(sym)} ${a.dir > 0 ? 'rises to' : 'falls to'} ${fp(sym, level)} (now ${fp(sym, p)})${a.note ? '\n📝 ' + a.note : ''}`);
 }
-function pairMenu(id, c) {
-  const syms = (c.list.length ? c.list : DEFAULT_PAIRS).slice(0, 40);
-  const kb = grid(syms.map(s => ({ text: nice(s).replace(' Index', ''), callback_data: 'al:' + s })), 2);
+function pairMenu(id, c, name) {
+  const L = getLists(c);
+  if (!name || !L[name]) return listPicker(id, c, 'pl', '🔔 New alert — which list?');
+  const kb = grid(L[name].map(s => ({ text: short(s), callback_data: 'al:' + s })), 2);
   kb.push([{ text: '✏️ Another symbol', callback_data: 'other' }]);
-  return say(id, 'Choose the pair for your alert:', { inline_keyboard: kb });
+  return say(id, `Choose the pair (${name}):`, { inline_keyboard: kb });
 }
 function alertsMenu(id, c) {
   if (!c.alerts.length) return say(id, 'You have no alerts. Tap 🔔 New alert to set one.');
@@ -305,6 +344,15 @@ async function onCallback(q) {
     return say(id, `${nice(sym)} is now ${qt ? fmtNum(sym, qt.p) : 'unavailable (market may be closed)'}.\n\nType your alert price (you can add a note after it, e.g. 1.2650 H1 order block):`, { force_reply: true, input_field_placeholder: qt ? String(qt.p) : 'price' });
   }
   if (d === 'other') { c.pending = { kind: 'symbol' }; return say(id, 'Type the symbol, e.g. GBPJPY, STEP_INDEX_300, VOLATILITY_25_1S:', { force_reply: true }); }
+  const arg = d.slice(d.indexOf(':') + 1);
+  if (d === 'lists') return listPicker(id, c, 'wl', '📋 Choose a watchlist:');
+  if (d.startsWith('wl:')) return showList(id, c, arg);
+  if (d.startsWith('pl:')) return pairMenu(id, c, arg);
+  if (d.startsWith('ad:')) { c.pending = { kind: 'add', list: arg }; return say(id, `Type the symbols to add to ${arg}, separated by spaces, e.g.\nGBPAUD STEP_INDEX VOLATILITY_25_1S`, { force_reply: true }); }
+  if (d.startsWith('rm:')) { const L = getLists(c); return say(id, `Tap a symbol to remove it from ${arg}:`, { inline_keyboard: grid((L[arg] || []).map(s => ({ text: '❌ ' + short(s), callback_data: 'rs:' + arg + '|' + s })), 2).concat([[{ text: '🗑 Delete this whole list', callback_data: 'dx:' + arg }]]) }); }
+  if (d.startsWith('rs:')) { const [n, s] = arg.split('|'); const L = getLists(c); if (L[n]) { L[n] = L[n].filter(x => x !== s); await save(id); } return showList(id, c, n); }
+  if (d.startsWith('dx:')) { const L = getLists(c); delete L[arg]; await save(id); return listPicker(id, c, 'wl', `Deleted ${arg}. Your watchlists:`); }
+  if (d === 'nl') { c.pending = { kind: 'newlist' }; return say(id, 'Type a name for the new list (e.g. Crypto):', { force_reply: true }); }
   if (d.startsWith('dl:')) {
     const n = c.alerts.length; c.alerts = c.alerts.filter(a => String(a.id) !== d.slice(3));
     if (c.alerts.length !== n) { await save(id); await say(id, 'Alert deleted.'); }
@@ -316,9 +364,9 @@ async function onCommand(id, text) {
   const c = await loadChat(id);
   const t0 = text.trim();
   if (t0 === '🔔 New alert') { c.pending = null; return pairMenu(id, c); }
-  if (t0 === '📋 Watchlist') { c.pending = null; return showList(id, c); }
+  if (t0 === '📋 Watchlists' || t0 === '📋 Watchlist') { c.pending = null; return showList(id, c); }
   if (t0 === '🗂 My alerts') { c.pending = null; return alertsMenu(id, c); }
-  if (t0 === '➕ Add to watchlist') { c.pending = { kind: 'add' }; return say(id, 'Type the symbols to add, separated by spaces, e.g.\nSTEP_INDEX JUMP_75_INDEX VOLATILITY_25_1S GBPUSD', { force_reply: true }); }
+  if (t0 === '➕ Add to watchlist') { c.pending = null; return listPicker(id, c, 'ad', 'Add to which list?'); }
   if (c.pending && !t0.startsWith('/')) {
     const p = c.pending; c.pending = null;
     if (p.kind === 'price') {
@@ -327,7 +375,8 @@ async function onCommand(id, text) {
       return createAlert(id, c, p.sym, level, note.join(' '));
     }
     if (p.kind === 'symbol') { const sym = toSym(t0.split(/\s+/)[0]); return onCallback({ id: '0', data: 'al:' + sym, message: { chat: { id } } }); }
-    if (p.kind === 'add') text = '/add ' + t0;
+    if (p.kind === 'add') return addToList(id, c, p.list || c.cur || Object.keys(getLists(c))[0], t0.split(/[\s,]+/).filter(Boolean));
+    if (p.kind === 'newlist') { const n = t0.replace(/[|:]/g, '').slice(0, 20) || 'List'; getLists(c)[n] = getLists(c)[n] || []; await save(id); c.pending = { kind: 'add', list: n }; return say(id, `Created ${n}. Now type the symbols to add:`, { force_reply: true }); }
   }
   const [cmd0, ...args] = text.trim().split(/\s+/);
   const cmd = cmd0.toLowerCase().replace(/@.*$/, '');
@@ -354,20 +403,11 @@ async function onCommand(id, text) {
     const [a] = c.alerts.splice(n - 1, 1); await save(id);
     return say(id, `Deleted: ${nice(a.sym)} ${fp(a.sym, a.level)}`);
   }
-  if (cmd === '/wl' || cmd === '/watchlist') return showList(id, c);
+  if (cmd === '/wl' || cmd === '/watchlist') { const L = getLists(c); const n = Object.keys(L).find(k => k.toLowerCase() === (args[0] || '').toLowerCase()); return showList(id, c, n); }
   if (cmd === '/add') {
-    if (!args.length) return say(id, 'Example: /add STEP_INDEX JUMP_75_INDEX V25S GBPUSD');
-    const syms = [...new Set(args.map(toSym))].filter(s => !c.list.includes(s));
-    const qs = await Promise.all(syms.map(s => quote(s)));
-    const ok = [], bad = [];
-    syms.forEach((s, i) => { if (qs[i] || s.startsWith('frx')) ok.push(s); else bad.push(s); });
-    c.list.push(...ok.slice(0, Math.max(0, 40 - c.list.length))); await save(id);
-    return say(id, (ok.length ? `✅ Added: ${ok.map(nice).join(', ')}` : 'Nothing new added.') + (bad.length ? `\n❓ Not found: ${bad.join(', ')} (see /symbols)` : '') + `\nYou have ${c.list.length} on your watchlist. Send /wl to see prices.`);
-  }
-  if (cmd === '/remove') {
-    const syms = args.map(toSym); const before = c.list.length;
-    c.list = c.list.filter(s => !syms.includes(s)); await save(id);
-    return say(id, before === c.list.length ? 'That symbol isn’t on your watchlist. Send /wl to see it.' : `Removed. ${c.list.length} left.`);
+    if (!args.length) return say(id, 'Example: /add Forex GBPAUD EURCAD   (list name first is optional)');
+    const L = getLists(c); const n = Object.keys(L).find(k => k.toLowerCase() === args[0].toLowerCase());
+    return addToList(id, c, n || c.cur || Object.keys(L)[0], n ? args.slice(1) : args);
   }
   if (cmd === '/clear') { c.alerts = []; await save(id); return say(id, 'All alerts deleted.'); }
   if (cmd === '/watch') {
