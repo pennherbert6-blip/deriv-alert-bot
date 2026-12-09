@@ -30,6 +30,13 @@ function addName(code, display) {
   for (const k of keys) if (k && !NAMES[k]) NAMES[k] = code;
 }
 for (const [k, v] of Object.entries(STATIC)) NAMES[k] = NAMES[k] || v;
+// Step indices are priced on Deriv's feed but missing from its symbol list, so add them by hand
+const STEPS = [['stpRNG', 'Step Index'], ['stpRNG2', 'Step Index 200'], ['stpRNG3', 'Step Index 300'], ['stpRNG4', 'Step Index 400'], ['stpRNG5', 'Step Index 500']];
+for (const [c, n] of STEPS) DISPLAY[c] = n;
+// market groups like MT5's Market Watch
+const CATS = {}; // submarket -> [codes]
+const CAT_NAMES = { major_pairs: '💱 Forex Majors', minor_pairs: '💱 Forex Minors', metals: '🥇 Metals', americas_OTC: '📈 Indices: Americas', europe_OTC: '📈 Indices: Europe', asia_oceania_OTC: '📈 Indices: Asia', non_stable_coin: '🪙 Crypto', random_index: '🌪 Volatility', crash_index: '💥 Crash / Boom', jump_index: '🦘 Jump', step_index: '🪜 Step', range_index: '📦 Range Break', random_daily: '🐂 Daily Reset', forex_basket: '🧺 Forex Baskets', commodity_basket: '🧺 Gold Basket' };
+const CAT_ORDER = Object.keys(CAT_NAMES);
 function toSym(s) {
   const u = norm(s);
   if (ALIAS[u]) return ALIAS[u];
@@ -55,10 +62,10 @@ async function tg(method, body) {
     return await r.json();
   } catch (e) { console.error('tg', method, e.message); return { ok: false }; }
 }
-const MENU = { keyboard: [[{ text: '🔔 New alert' }, { text: '📋 Watchlists' }], [{ text: '🗂 My alerts' }, { text: '➕ Add to watchlist' }]], resize_keyboard: true, is_persistent: true };
+const MENU = { keyboard: [[{ text: '🔔 New alert' }, { text: '📋 Watchlists' }], [{ text: '📂 Markets' }, { text: '🗂 My alerts' }], [{ text: '➕ Add to watchlist' }]], resize_keyboard: true, is_persistent: true };
 const say = (chat, text, markup) => tg('sendMessage', { chat_id: chat, text, disable_web_page_preview: true, reply_markup: markup || MENU });
 const DEFAULT_LISTS = {
-  Deriv: ['VOLATILITY_25_INDEX', 'VOLATILITY_90_1S', 'VOLATILITY_5_INDEX', 'JUMP_75_INDEX', 'VOLATILITY_50_1S', 'JUMP_100_INDEX', 'VOLATILITY_30_1S', 'VOLATILITY_100_1S', 'VOLATILITY_15_INDEX', 'VOLATILITY_15_1S', 'VOLATILITY_5_1S', 'STEP_INDEX_300', 'VOLATILITY_75_1S', 'JUMP_10_INDEX', 'STEP_INDEX', 'VOLATILITY_25_1S', 'VOLATILITY_10_INDEX', 'VOLATILITY_10_1S', 'STEP_INDEX_200', 'STEP_INDEX_500', 'STEP_INDEX_400', 'VOLATILITY_50_INDEX', 'VOLATILITY_150_1S', 'VOLATILITY_75_INDEX', 'JUMP_50_INDEX', 'JUMP_25_INDEX', 'VOLATILITY_30_INDEX'],
+  Deriv: ['VOLATILITY_25_INDEX', 'VOLATILITY_90_1S', 'JUMP_75_INDEX', 'VOLATILITY_50_1S', 'JUMP_100_INDEX', 'VOLATILITY_30_1S', 'VOLATILITY_100_1S', 'VOLATILITY_15_1S', 'STEP_INDEX_300', 'VOLATILITY_75_1S', 'JUMP_10_INDEX', 'STEP_INDEX', 'VOLATILITY_25_1S', 'VOLATILITY_10_INDEX', 'VOLATILITY_10_1S', 'STEP_INDEX_200', 'STEP_INDEX_500', 'STEP_INDEX_400', 'VOLATILITY_50_INDEX', 'VOLATILITY_75_INDEX', 'JUMP_50_INDEX', 'JUMP_25_INDEX'],
   Forex: ['USDJPY', 'EURUSD', 'GBPUSD', 'AUDUSD', 'GBPJPY', 'USDCAD', 'USDCHF', 'NZDUSD', 'EURJPY', 'GBPCAD', 'XAUUSD', 'NAS100']
 };
 const DEFAULT_PAIRS = ['frxGBPUSD', 'frxEURUSD', 'frxUSDJPY', 'frxXAUUSD', 'R_75', '1HZ75V', 'R_25', '1HZ25V', 'stpRNG', 'JD75', 'BOOM1000', 'CRASH1000'];
@@ -70,7 +77,7 @@ const HEAD = '📌 Alert storage — please keep this message pinned.\n';
 const loading = {};
 function loadChat(id) { return loading[id] = loading[id] || loadChat2(id); }
 async function loadChat2(id) {
-  const c = { alerts: [], watch: [], list: [], lists: null, storeMsg: null };
+  const c = { id, alerts: [], watch: [], list: [], lists: null, storeMsg: null };
   const r = await tg('getChat', { chat_id: id });
   const pm = r.ok && r.result.pinned_message;
   if (pm && pm.text && pm.text.startsWith(HEAD)) {
@@ -131,7 +138,11 @@ function loadSymbols() {
   const id = reqId++;
   onceHandlers[id] = m => {
     const list = m.active_symbols || [];
-    for (const x of list) { const code = x.symbol || x.underlying_symbol; const name = x.display_name || x.underlying_symbol_name || x.name; if (code && name) addName(code, name); }
+    if (list.length) for (const k of Object.keys(CATS)) delete CATS[k];
+    for (const x of list) { const code = x.symbol || x.underlying_symbol; const name = x.display_name || x.underlying_symbol_name || x.name; if (code && name) { addName(code, name); const sub = x.submarket || 'other'; (CATS[sub] = CATS[sub] || []).push(code); } }
+    for (const [c, n] of STEPS) { addName(c, n); }
+    CATS.step_index = STEPS.map(x => x[0]);
+    for (const k of Object.keys(CATS)) CATS[k].sort((a, b) => nice(a).localeCompare(nice(b), 'en', { numeric: true }));
     console.log('Loaded', list.length, 'Deriv symbols');
   };
   send({ active_symbols: 'brief', req_id: id });
@@ -236,7 +247,8 @@ Use the menu buttons below, or type commands:
 /unwatch GBPUSD — stop them
 /symbols — symbol names you can use
 
-Watchlist:
+Markets & watchlists:
+📂 Markets — every Deriv symbol, grouped like MT5
 /wl Forex — prices of a list (you have Deriv and Forex)
 /add Forex GBPAUD EURCAD — add symbols to a list
 
@@ -282,9 +294,14 @@ function getLists(c) {
     if (c.list && c.list.length) c.lists['My list'] = c.list;
     c.list = [];
   }
+  if (Object.keys(DISPLAY).length > 50 && !c.cleaned) {
+    c.cleaned = true; let dropped = 0;
+    for (const n of Object.keys(c.lists)) { const before = c.lists[n].length; c.lists[n] = c.lists[n].filter(s => s.startsWith('frx') || DISPLAY[s]); dropped += before - c.lists[n].length; }
+    if (dropped) setTimeout(() => save(c.id), 0);
+  }
   return c.lists;
 }
-const short = s => nice(s).replace(' Index', '').replace('Volatility', 'Vol');
+const short = s => { const n = nice(s); return n.startsWith('Step') ? n : n.replace(' Index', '').replace('Volatility', 'Vol'); };
 function listPicker(id, c, act, title) {
   const L = getLists(c);
   const kb = grid(Object.keys(L).map(n => ({ text: `${n} (${L[n].length})`, callback_data: act + ':' + n })), 2);
@@ -310,6 +327,27 @@ async function addToList(id, c, name, words) {
   syms.forEach((s, i) => { if (qs[i] || s.startsWith('frx')) ok.push(s); else bad.push(s); });
   L[name].push(...ok.slice(0, Math.max(0, 40 - L[name].length))); c.cur = name; await save(id);
   return say(id, (ok.length ? `✅ Added to ${name}: ${ok.map(short).join(', ')}` : 'Nothing new added.') + (bad.length ? `\n❓ Not found: ${bad.join(', ')} (see /symbols)` : '') + `\n${name} now has ${L[name].length} symbols.`, { inline_keyboard: [[{ text: `📋 Open ${name}`, callback_data: 'wl:' + name }]] });
+}
+
+// ---------- MT5-style market browser ----------
+function marketsMenu(id) {
+  const keys = [...CAT_ORDER.filter(k => CATS[k] && CATS[k].length), ...Object.keys(CATS).filter(k => !CAT_NAMES[k] && CATS[k].length)];
+  if (!keys.length) return say(id, 'Still loading Deriv symbols, try again in a few seconds.');
+  return say(id, '📂 Markets — choose a group:', { inline_keyboard: grid(keys.map(k => ({ text: `${CAT_NAMES[k] || k.replace(/_/g, ' ')} (${CATS[k].length})`, callback_data: 'mk:' + k })), 2) });
+}
+async function showCategory(id, c, k) {
+  const syms = CATS[k] || [];
+  const qs = await Promise.all(syms.map(s => quote(s)));
+  const lines = syms.map((s, i) => { const q = qs[i]; return q ? `${q.chg >= 0 ? '🟢' : '🔴'} ${short(s)}: ${fmtNum(s, q.p)} (${q.chg >= 0 ? '+' : ''}${q.chg.toFixed(2)}%)` : `⚪ ${short(s)}: closed`; });
+  const kb = grid(syms.map(s => ({ text: short(s), callback_data: 'sy:' + s })), 3);
+  kb.push([{ text: '➕ Add whole group to a list', callback_data: 'aa:' + k }], [{ text: '📂 All markets', callback_data: 'mkt' }]);
+  return say(id, `${CAT_NAMES[k] || k} · ${fmtTime(new Date())}\n\n${lines.join('\n')}\n\nTap a symbol to set an alert or add it to a list.`, { inline_keyboard: kb });
+}
+async function showSymbol(id, c, sym) {
+  const q = await quote(sym); const L = getLists(c);
+  const kb = [[{ text: '🔔 Set an alert', callback_data: 'al:' + sym }]];
+  kb.push(...grid(Object.keys(L).map(n => ({ text: (L[n].includes(sym) ? '✅ In ' : '➕ Add to ') + n, callback_data: 'as:' + n + '|' + sym })), 2));
+  return say(id, `${nice(sym)}\n${q ? `${fmtNum(sym, q.p)} (${q.chg >= 0 ? '+' : ''}${q.chg.toFixed(2)}% today)` : 'Market closed / no price right now'}`, { inline_keyboard: kb });
 }
 
 async function createAlert(id, c, sym, level, note) {
@@ -345,6 +383,12 @@ async function onCallback(q) {
   }
   if (d === 'other') { c.pending = { kind: 'symbol' }; return say(id, 'Type the symbol, e.g. GBPJPY, STEP_INDEX_300, VOLATILITY_25_1S:', { force_reply: true }); }
   const arg = d.slice(d.indexOf(':') + 1);
+  if (d === 'mkt') return marketsMenu(id);
+  if (d.startsWith('mk:')) return showCategory(id, c, arg);
+  if (d.startsWith('sy:')) return showSymbol(id, c, arg);
+  if (d.startsWith('as:')) { const [n, s] = arg.split('|'); const L = getLists(c); if (!L[n]) L[n] = []; if (!L[n].includes(s)) { L[n].push(s); await save(id); } return say(id, `✅ ${nice(s)} is in ${n}.`, { inline_keyboard: [[{ text: `📋 Open ${n}`, callback_data: 'wl:' + n }, { text: '📂 Markets', callback_data: 'mkt' }]] }); }
+  if (d.startsWith('aa:')) { const L = getLists(c); return say(id, `Add all of ${CAT_NAMES[arg] || arg} to which list?`, { inline_keyboard: grid(Object.keys(L).map(n => ({ text: n, callback_data: 'ab:' + arg + '|' + n })), 2) }); }
+  if (d.startsWith('ab:')) { const [k, n] = arg.split('|'); const L = getLists(c); if (!L[n]) L[n] = []; let added = 0; for (const s of CATS[k] || []) if (!L[n].includes(s) && L[n].length < 60) { L[n].push(s); added++; } await save(id); return say(id, `✅ Added ${added} symbols to ${n}.`, { inline_keyboard: [[{ text: `📋 Open ${n}`, callback_data: 'wl:' + n }]] }); }
   if (d === 'lists') return listPicker(id, c, 'wl', '📋 Choose a watchlist:');
   if (d.startsWith('wl:')) return showList(id, c, arg);
   if (d.startsWith('pl:')) return pairMenu(id, c, arg);
@@ -365,6 +409,7 @@ async function onCommand(id, text) {
   const t0 = text.trim();
   if (t0 === '🔔 New alert') { c.pending = null; return pairMenu(id, c); }
   if (t0 === '📋 Watchlists' || t0 === '📋 Watchlist') { c.pending = null; return showList(id, c); }
+  if (t0 === '📂 Markets') { c.pending = null; return marketsMenu(id); }
   if (t0 === '🗂 My alerts') { c.pending = null; return alertsMenu(id, c); }
   if (t0 === '➕ Add to watchlist') { c.pending = null; return listPicker(id, c, 'ad', 'Add to which list?'); }
   if (c.pending && !t0.startsWith('/')) {
